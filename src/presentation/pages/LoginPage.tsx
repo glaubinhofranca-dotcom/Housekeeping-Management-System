@@ -28,21 +28,19 @@ export function LoginPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  // Check whether any admin account exists
+  // Check whether any admin/user profile already exists via least-privilege boolean RPC
   useEffect(() => {
     async function check() {
-      const { count, error } = await supabase
-        .from('profiles')
-        .select('*', { count: 'exact', head: true })
+      const { data, error: rpcErr } = await supabase.rpc('has_any_profile')
 
-      if (error) {
-        // Table might not exist yet
-        setError('Database not configured. Please run the setup SQL in Supabase first.')
-        setMode('login')
+      if (!rpcErr && typeof data === 'boolean') {
+        setMode(data ? 'login' : 'first-run')
         return
       }
 
-      setMode(count === 0 ? 'first-run' : 'login')
+      // Graceful fallback when RPC is not yet installed: default to sign-in form
+      // (never infer first-run from anon count=0 under RLS, which hides existing rows)
+      setMode('login')
     }
     check()
   }, [])

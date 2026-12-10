@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { Subscription } from '@supabase/supabase-js'
 import { supabase, adminClient } from '@/infrastructure/supabase'
 import { logger } from '@/infrastructure/logger'
 import { isValidEmail, normalizeEmail, validatePasswordStrength } from '@/domain/roomRules'
@@ -17,7 +18,7 @@ interface AuthStore {
   authLoading: boolean
   authError: string | null
 
-  init: () => Promise<void>
+  init: () => Promise<() => void>
   login: (email: string, password: string) => Promise<void>
   logout: () => Promise<void>
   createUser: (name: string, email: string, password: string, role: UserRole) => Promise<void>
@@ -26,12 +27,18 @@ interface AuthStore {
   loadAllProfiles: () => Promise<void>
 }
 
+let authSubscription: Subscription | null = null
+
+/**
+ * Fetches the authoritative profile from public.profiles (protected by RLS).
+ * Never trusts client-editable user_metadata.role for authorization.
+ */
 async function fetchProfile(
   userId: string,
   userEmail?: string,
-  userMeta?: Record<string, unknown>,
+  displayName?: string,
 ): Promise<AuthProfile | null> {
-  // 1. Try finding by ID
+  // 1. Primary lookup by authenticated user UUID
   const { data: byId, error: byIdErr } = await supabase
     .from('profiles')
     .select('*')
@@ -47,7 +54,7 @@ async function fetchProfile(
     return { id: byId.id, name: byId.name, role: byId.role as UserRole, email: byId.email }
   }
 
-  // 2. Fallback: find by normalized email if profile ID mismatched
+  // 2. Fallback: repair legacy profile matched by email (RLS limits who can update)
   if (userEmail) {
     const cleanEmail = normalizeEmail(userEmail)
     const { data: byEmail } = await supabase
@@ -61,19 +68,11 @@ async function fetchProfile(
       return { id: userId, name: byEmail.name, role: byEmail.role as UserRole, email: cleanEmail }
     }
 
-    // 3. Fallback: create minimal profile from verified auth metadata (never elevate role from client)
-    const name = typeof userMeta?.name === 'string' && userMeta.name.trim()
-      ? userMeta.name.trim()
-      : cleanEmail.split('@')[0]
-    const metaRole = userMeta?.role
-    const role: UserRole =
-      metaRole === 'admin' || metaRole === 'supervisor' || metaRole === 'housekeeper'
-        ? metaRole
-        : 'housekeeper'
-
+    // 3. Minimal fallback: always least-privilege ('housekeeper'), never from user_metadata.role
+    const safeName = displayName?.trim() || cleanEmail.split('@')[0]
     const { data: created } = await supabase
       .from('profiles')
-      .upsert({ id: userId, name, role, email: cleanEmail })
+      .upsert({ id: userId, name: safeName, role: 'housekeeper', email: cleanEmail })
       .select('*')
       .maybeSingle()
 
@@ -94,15 +93,15 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   init: async () => {
     try {
       await logger.trace('auth.init', async () => {
-        const { data: { session } } = await supabase.auth.getSession()
-        if (session?.user) {
-          const profile = await fetchProfile(
-            session.user.id,
-            session.user.email,
-            session.user.user_metadata,
-          )
+        // Verify active session server-side with Supabase Auth via getUser()
+        const { data: { user }, error } = await supabase.auth.getUser()
+
+        if (!error && user) {
+          const displayName =
+            typeof user.user_metadata?.name === 'string' ? user.user_metadata.name : undefined
+          const profile = await fetchProfile(user.id, user.email, displayName)
           if (profile) {
-            set({ profile, authLoading: false })
+            set({ profile, authLoading: false, authError: null })
           } else {
             await supabase.auth.signOut()
             set({ profile: null, authLoading: false, authError: null })
@@ -113,6 +112,47 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       })
     } catch {
       set({ profile: null, authLoading: false })
+    }
+
+    // Subscribe once to Auth state transitions (sign-out, token refresh, cross-tab sync)
+    if (authSubscription) {
+      authSubscription.unsubscribe()
+      authSubscription = null
+    }
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT' || !session?.user) {
+        set({ profile: null, allProfiles: [], authLoading: false })
+        return
+      }
+
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        const current = get().profile
+        if (current && current.id === session.user.id && event === 'TOKEN_REFRESHED') {
+          return
+        }
+        const displayName =
+          typeof session.user.user_metadata?.name === 'string'
+            ? session.user.user_metadata.name
+            : undefined
+        // Defer DB lookup out of onAuthStateChange callback to prevent auth lock contention
+        setTimeout(() => {
+          fetchProfile(session.user.id, session.user.email, displayName).then((profile) => {
+            if (profile) {
+              set({ profile, authLoading: false, authError: null })
+            }
+          })
+        }, 0)
+      }
+    })
+
+    authSubscription = subscription
+
+    return () => {
+      if (authSubscription) {
+        authSubscription.unsubscribe()
+        authSubscription = null
+      }
     }
   },
 
@@ -138,10 +178,14 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           set({ authError: 'Login failed.' })
           return
         }
+        const displayName =
+          typeof data.session.user.user_metadata?.name === 'string'
+            ? data.session.user.user_metadata.name
+            : undefined
         const profile = await fetchProfile(
           data.session.user.id,
           data.session.user.email,
-          data.session.user.user_metadata,
+          displayName,
         )
         if (!profile) {
           await supabase.auth.signOut()
@@ -177,11 +221,12 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       const { data, error } = await adminClient.auth.signUp({
         email: cleanEmail,
         password,
-        options: { data: { name: cleanName, role } },
+        options: { data: { name: cleanName } },
       })
       if (error) throw new Error(error.message)
       if (!data.user) throw new Error('User creation failed.')
 
+      // Authoritative role assignment runs under the authenticated admin session (enforced by RLS)
       const { error: profileErr } = await supabase
         .from('profiles')
         .upsert({ id: data.user.id, name: cleanName, role, email: cleanEmail })

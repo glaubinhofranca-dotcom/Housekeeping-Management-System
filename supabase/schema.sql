@@ -1,7 +1,17 @@
 -- ============================================================================
--- HOUSEKEEPER PRO — SCHEMA, SEGURANÇA (RLS), INTEGRIDADE E VIEWS DE BI
+-- HOUSEKEEPER PRO — SCHEMA, AUTH/RLS OFICIAL SUPABASE, TRIGGERS E VIEWS DE BI
 -- Idempotente: pode ser re-executado com segurança no SQL Editor do Supabase.
+-- Segue o checklist oficial de segurança e performance do Supabase Postgres:
+--   • Funções SECURITY DEFINER no schema não exposto `private` com search_path = ''
+--   • Chamadas (SELECT auth.uid()) encapsuladas nas policies (initPlan caching)
+--   • Views analíticas com security_invoker = true (nunca ignoram RLS)
+--   • Trigger de signup imune a spoofing de role via user_metadata
 -- ============================================================================
+
+-- 0. Schema privado (não exposto na Data API do PostgREST)
+CREATE SCHEMA IF NOT EXISTS private;
+REVOKE ALL ON SCHEMA private FROM PUBLIC, anon;
+GRANT USAGE ON SCHEMA private TO authenticated;
 
 -- 1. Tabela de Perfis
 CREATE TABLE IF NOT EXISTS public.profiles (
@@ -42,7 +52,7 @@ CREATE TABLE IF NOT EXISTS public.room_history (
 );
 
 -- ----------------------------------------------------------------------------
--- INTEGRIDADE RELACIONAL E RESTRIÇÕES (SQL / NEC CT5610)
+-- INTEGRIDADE RELACIONAL, RESTRIÇÕES E ÍNDICES (NEC CT5610 / Postgres Best Practices)
 -- ----------------------------------------------------------------------------
 DO $$
 BEGIN
@@ -74,7 +84,6 @@ BEGIN
   END IF;
 END $$;
 
--- Índices de consulta operacional e analítica
 CREATE INDEX IF NOT EXISTS idx_rooms_status ON public.rooms (status);
 CREATE INDEX IF NOT EXISTS idx_rooms_assigned_to ON public.rooms (assigned_to);
 CREATE INDEX IF NOT EXISTS idx_rooms_floor_priority ON public.rooms (floor, priority);
@@ -82,35 +91,80 @@ CREATE INDEX IF NOT EXISTS idx_room_history_room_created ON public.room_history 
 CREATE INDEX IF NOT EXISTS idx_profiles_role ON public.profiles (role);
 
 -- ----------------------------------------------------------------------------
--- ROW LEVEL SECURITY (RLS) E FUNÇÕES SECURITY DEFINER (SEM RECURSÃO)
+-- FUNÇÕES INTERNAS DE AUTORIZAÇÃO (SCHEMA PRIVATE + search_path = '')
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION private.current_user_role()
+RETURNS TEXT
+LANGUAGE plpgsql
+SECURITY DEFINER
+STABLE
+SET search_path = ''
+AS $$
+DECLARE
+  v_role TEXT;
+BEGIN
+  SELECT p.role INTO v_role
+  FROM public.profiles AS p
+  WHERE p.id = (SELECT auth.uid());
+  RETURN v_role;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION private.is_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = ''
+AS $$
+  SELECT private.current_user_role() = 'admin';
+$$;
+
+CREATE OR REPLACE FUNCTION private.is_admin_or_supervisor()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = ''
+AS $$
+  SELECT private.current_user_role() IN ('admin', 'supervisor');
+$$;
+
+REVOKE ALL ON FUNCTION private.current_user_role() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION private.is_admin() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION private.is_admin_or_supervisor() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION private.current_user_role() TO authenticated;
+GRANT EXECUTE ON FUNCTION private.is_admin() TO authenticated;
+GRANT EXECUTE ON FUNCTION private.is_admin_or_supervisor() TO authenticated;
+
+-- RPC booleana segura para tela de login detectar primeiro acesso sem expor dados de profiles
+CREATE OR REPLACE FUNCTION public.has_any_profile()
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = ''
+AS $$
+  SELECT EXISTS (SELECT 1 FROM public.profiles LIMIT 1);
+$$;
+
+REVOKE ALL ON FUNCTION public.has_any_profile() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.has_any_profile() TO anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- ROW LEVEL SECURITY (RLS) — OTIMIZADO COM (SELECT ...)
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rooms ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.room_history ENABLE ROW LEVEL SECURITY;
 
-CREATE OR REPLACE FUNCTION public.current_user_role()
-RETURNS TEXT AS $$
-DECLARE
-  v_role TEXT;
-BEGIN
-  SELECT role INTO v_role FROM public.profiles WHERE id = auth.uid();
-  RETURN v_role;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
-
-CREATE OR REPLACE FUNCTION public.is_admin()
-RETURNS BOOLEAN AS $$
-BEGIN
-  RETURN public.current_user_role() = 'admin';
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
-
-CREATE OR REPLACE FUNCTION public.is_admin_or_supervisor()
-RETURNS BOOLEAN AS $$
-BEGIN
-  RETURN public.current_user_role() IN ('admin', 'supervisor');
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
+-- Menor privilégio na camada de grants: anon não acessa tabelas diretamente
+REVOKE ALL ON public.profiles FROM anon;
+REVOKE ALL ON public.rooms FROM anon;
+REVOKE ALL ON public.room_history FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.profiles TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.rooms TO authenticated;
+GRANT SELECT ON public.room_history TO authenticated;
 
 -- Políticas de PROFILES (sem recursão e sem escalonamento de privilégio)
 DROP POLICY IF EXISTS "Usuários autenticados podem ver perfis" ON public.profiles;
@@ -131,23 +185,26 @@ CREATE POLICY "Inserção de perfis"
   ON public.profiles FOR INSERT
   TO authenticated
   WITH CHECK (
-    public.is_admin()
-    OR (auth.uid() = id AND (role = 'housekeeper' OR NOT EXISTS (SELECT 1 FROM public.profiles)))
+    (SELECT private.is_admin())
+    OR (
+      (SELECT auth.uid()) = id
+      AND (role = 'housekeeper' OR NOT (SELECT public.has_any_profile()))
+    )
   );
 
 CREATE POLICY "Atualização de perfis"
   ON public.profiles FOR UPDATE
   TO authenticated
-  USING (auth.uid() = id OR public.is_admin())
+  USING ((SELECT auth.uid()) = id OR (SELECT private.is_admin()))
   WITH CHECK (
-    public.is_admin()
-    OR (auth.uid() = id AND role = public.current_user_role())
+    (SELECT private.is_admin())
+    OR ((SELECT auth.uid()) = id AND role = (SELECT private.current_user_role()))
   );
 
 CREATE POLICY "Exclusão de perfis por admin"
   ON public.profiles FOR DELETE
   TO authenticated
-  USING (public.is_admin());
+  USING ((SELECT private.is_admin()));
 
 -- Políticas de ROOMS (menor privilégio: camareira só atualiza quartos atribuídos a ela)
 DROP POLICY IF EXISTS "Usuários autenticados podem ler quartos" ON public.rooms;
@@ -158,23 +215,29 @@ DROP POLICY IF EXISTS "Leitura de quartos para autenticados" ON public.rooms;
 DROP POLICY IF EXISTS "Atualização de quartos para autenticados" ON public.rooms;
 DROP POLICY IF EXISTS "Escrita e exclusão de quartos por admin/supervisor" ON public.rooms;
 DROP POLICY IF EXISTS "Camareiras atualizam apenas quartos atribuídos" ON public.rooms;
+DROP POLICY IF EXISTS "Inserção de quartos por admin/supervisor" ON public.rooms;
+DROP POLICY IF EXISTS "Exclusão de quartos por admin/supervisor" ON public.rooms;
 
 CREATE POLICY "Leitura de quartos para autenticados"
   ON public.rooms FOR SELECT
   TO authenticated
   USING (true);
 
+CREATE POLICY "Inserção de quartos por admin/supervisor"
+  ON public.rooms FOR INSERT
+  TO authenticated
+  WITH CHECK ((SELECT private.is_admin_or_supervisor()));
+
 CREATE POLICY "Camareiras atualizam apenas quartos atribuídos"
   ON public.rooms FOR UPDATE
   TO authenticated
-  USING (public.is_admin_or_supervisor() OR assigned_to = auth.uid())
-  WITH CHECK (public.is_admin_or_supervisor() OR assigned_to = auth.uid());
+  USING ((SELECT private.is_admin_or_supervisor()) OR assigned_to = (SELECT auth.uid()))
+  WITH CHECK ((SELECT private.is_admin_or_supervisor()) OR assigned_to = (SELECT auth.uid()));
 
-CREATE POLICY "Escrita e exclusão de quartos por admin/supervisor"
-  ON public.rooms FOR ALL
+CREATE POLICY "Exclusão de quartos por admin/supervisor"
+  ON public.rooms FOR DELETE
   TO authenticated
-  USING (public.is_admin_or_supervisor())
-  WITH CHECK (public.is_admin_or_supervisor());
+  USING ((SELECT private.is_admin_or_supervisor()));
 
 -- Políticas de ROOM_HISTORY (somente leitura para autenticados; gravação via trigger)
 DROP POLICY IF EXISTS "Usuários autenticados podem ver histórico" ON public.room_history;
@@ -182,6 +245,11 @@ CREATE POLICY "Usuários autenticados podem ver histórico"
   ON public.room_history FOR SELECT
   TO authenticated
   USING (true);
+
+-- Limpar versões antigas expostas em public.* se existirem
+DROP FUNCTION IF EXISTS public.is_admin();
+DROP FUNCTION IF EXISTS public.is_admin_or_supervisor();
+DROP FUNCTION IF EXISTS public.current_user_role();
 
 -- ----------------------------------------------------------------------------
 -- REALTIME (VERIFICAÇÃO IDEMPOTENTE)
@@ -204,46 +272,61 @@ BEGIN
 END $$;
 
 -- ----------------------------------------------------------------------------
--- TRIGGERS DE DOMÍNIO E AUDITORIA
+-- TRIGGERS DE DOMÍNIO E AUDITORIA (search_path = '')
 -- ----------------------------------------------------------------------------
 
 -- Trigger 1: Sincronizar novos usuários do Supabase Auth com public.profiles
+-- Imune a escalonamento via raw_user_meta_data: só permite 'admin' no bootstrap inicial (tabela vazia).
 CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_has_profiles BOOLEAN;
+  v_role TEXT;
 BEGIN
+  SELECT EXISTS (SELECT 1 FROM public.profiles LIMIT 1) INTO v_has_profiles;
+  IF NOT v_has_profiles THEN
+    v_role := 'admin';
+  ELSE
+    v_role := 'housekeeper';
+  END IF;
+
   INSERT INTO public.profiles (id, name, role, email)
   VALUES (
     NEW.id,
-    COALESCE(NEW.raw_user_meta_data->>'name', NEW.email),
-    COALESCE(NEW.raw_user_meta_data->>'role', 'housekeeper'),
-    NEW.email
+    COALESCE(NULLIF(TRIM(NEW.raw_user_meta_data->>'name'), ''), split_part(NEW.email, '@', 1)),
+    v_role,
+    LOWER(NEW.email)
   )
-  ON CONFLICT (id) DO UPDATE
-  SET
-    name = EXCLUDED.name,
-    role = EXCLUDED.role,
-    email = EXCLUDED.email;
+  ON CONFLICT (id) DO NOTHING;
+
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
   AFTER INSERT ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
--- Trigger 2: Impedir que camareira altere campos administrativos do quarto ou faça transição inválida
+-- Trigger 2: Defesa em profundidade — camareira só altera status/priority/notes e transições válidas
 CREATE OR REPLACE FUNCTION public.enforce_housekeeper_room_update()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
 DECLARE
   v_role TEXT;
 BEGIN
-  -- Permite operações de sistema (ex: migrações sem auth.uid())
-  IF auth.uid() IS NULL THEN
+  IF (SELECT auth.uid()) IS NULL THEN
     RETURN NEW;
   END IF;
 
-  v_role := public.current_user_role();
+  v_role := private.current_user_role();
   IF v_role IN ('admin', 'supervisor') THEN
     RETURN NEW;
   END IF;
@@ -272,7 +355,7 @@ BEGIN
 
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 DROP TRIGGER IF EXISTS before_room_update_guard ON public.rooms;
 CREATE TRIGGER before_room_update_guard
@@ -281,7 +364,11 @@ CREATE TRIGGER before_room_update_guard
 
 -- Trigger 3: Auditoria automática de alterações nos quartos
 CREATE OR REPLACE FUNCTION public.log_room_changes()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
 BEGIN
   IF (OLD.status IS DISTINCT FROM NEW.status) OR (OLD.assigned_to IS DISTINCT FROM NEW.assigned_to) THEN
     INSERT INTO public.room_history (
@@ -294,7 +381,7 @@ BEGIN
       notes
     ) VALUES (
       NEW.id,
-      auth.uid(),
+      (SELECT auth.uid()),
       OLD.status,
       NEW.status,
       OLD.assigned_to,
@@ -304,7 +391,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 DROP TRIGGER IF EXISTS on_room_updated ON public.rooms;
 CREATE TRIGGER on_room_updated
@@ -312,11 +399,11 @@ CREATE TRIGGER on_room_updated
   FOR EACH ROW EXECUTE FUNCTION public.log_room_changes();
 
 -- ----------------------------------------------------------------------------
--- VIEWS ANALÍTICAS PARA BI / POWER BI / EXCEL / PDCA (CHECK & ACT)
+-- VIEWS ANALÍTICAS COM security_invoker = true (RESPEITAM RLS!)
 -- ----------------------------------------------------------------------------
 
--- View 1: KPIs consolidados do turno
-CREATE OR REPLACE VIEW public.v_shift_kpis AS
+CREATE OR REPLACE VIEW public.v_shift_kpis
+WITH (security_invoker = true) AS
 SELECT
   COUNT(*) AS total_rooms,
   COUNT(*) FILTER (WHERE status IN ('checkout', 'checkin_pending', 'occupied_dirty', 'vacant_dirty')) AS pending_rooms,
@@ -335,8 +422,8 @@ SELECT
   ) AS completion_rate_pct
 FROM public.rooms;
 
--- View 2: Carga e produtividade por camareira
-CREATE OR REPLACE VIEW public.v_housekeeper_workload AS
+CREATE OR REPLACE VIEW public.v_housekeeper_workload
+WITH (security_invoker = true) AS
 SELECT
   p.id AS staff_id,
   p.name AS housekeeper_name,
@@ -354,8 +441,8 @@ WHERE p.role = 'housekeeper'
 GROUP BY p.id, p.name
 ORDER BY pending_rooms DESC, p.name ASC;
 
--- View 3: Histórico de auditoria legível para governança e Power BI
-CREATE OR REPLACE VIEW public.v_room_turnaround_history AS
+CREATE OR REPLACE VIEW public.v_room_turnaround_history
+WITH (security_invoker = true) AS
 SELECT
   h.id,
   h.created_at,
@@ -375,3 +462,10 @@ LEFT JOIN public.profiles actor ON actor.id = h.changed_by
 LEFT JOIN public.profiles prev_hk ON prev_hk.id = h.old_assigned_to
 LEFT JOIN public.profiles next_hk ON next_hk.id = h.new_assigned_to
 ORDER BY h.created_at DESC;
+
+REVOKE ALL ON public.v_shift_kpis FROM anon;
+REVOKE ALL ON public.v_housekeeper_workload FROM anon;
+REVOKE ALL ON public.v_room_turnaround_history FROM anon;
+GRANT SELECT ON public.v_shift_kpis TO authenticated;
+GRANT SELECT ON public.v_housekeeper_workload TO authenticated;
+GRANT SELECT ON public.v_room_turnaround_history TO authenticated;

@@ -20,13 +20,15 @@ Arquitetura em camadas inspirada em Clean Architecture + DDD leve (proporcional 
 - Não adicionar bibliotecas pesadas sem justificativa arquitetural clara.
 
 ## 4. Regras que Evitam Armadilhas Conhecidas (Não Pule)
-1. **RLS sem recursão infinita (`42P17`)**: policies em `public.profiles` NUNCA podem fazer `SELECT` direto na própria tabela `public.profiles`. Use sempre as funções `SECURITY DEFINER`: `public.current_user_role()`, `public.is_admin()` e `public.is_admin_or_supervisor()`.
-2. **Proteção contra escalonamento de privilégio**: a policy `UPDATE` em `public.profiles` deve manter `WITH CHECK (public.is_admin() OR (auth.uid() = id AND role = public.current_user_role()))` para impedir que não-admins mudem o próprio `role`.
-3. **Integridade de FK UUID**: `rooms.assigned_to` referencia `public.profiles(id)` (UUID). Nunca coloque strings fictícias (`'hk-1'`) em `DEFAULT_ROOMS` — use `null`.
-4. **Ciclo de sessão pós-login**: `useRoomStore.init()` deve ser disparado reativamente quando `profile?.id` mudar em `src/App.tsx`, e `useRoomStore.reset()` deve remover canais Realtime no logout.
-5. **Fonte única de status pendentes**: importe `HOUSEKEEPER_WORK_STATUSES` e `DND_ELIGIBLE_STATUSES` de `src/domain/roomRules.ts`. Nunca inclua `'clean'` como status pendente da camareira.
-6. **Segurança em exportação CSV**: toda célula exportada deve passar por `sanitizeCsvCell()` para neutralizar CSV/Excel Formula Injection (`=`, `+`, `-`, `@`).
-7. **Sem segredos no código ou nos logs**: nunca exponha `service_role_key` no front-end e nunca logue senhas ou tokens (`logger.ts` redige campos sensíveis automaticamente).
+1. **RLS sem recursão infinita (`42P17`) e sem funções expostas**: policies em `public.profiles` NUNCA podem fazer `SELECT` direto na própria tabela `public.profiles`. Use sempre as funções no schema não exposto `private` com `SET search_path = ''` encapsuladas em `(SELECT ...)`: `(SELECT private.current_user_role())`, `(SELECT private.is_admin())` e `(SELECT private.is_admin_or_supervisor())`.
+2. **Proteção contra escalonamento de privilégio (`user_metadata`)**: nunca confie em `user_metadata.role` para autorização no cliente ou no banco. A policy `UPDATE` em `public.profiles` deve manter `WITH CHECK ((SELECT private.is_admin()) OR ((SELECT auth.uid()) = id AND role = (SELECT private.current_user_role())))`.
+3. **Views com `security_invoker = true`**: toda view em `public` (`v_shift_kpis`, `v_housekeeper_workload`, `v_room_turnaround_history`) deve usar `WITH (security_invoker = true)` para respeitar RLS.
+4. **Rotas protegidas e `first-run`**: rotas `/login`, `/dashboard`, `/my-rooms` e `/admin` são protegidas por `resolveRouteAccess()` + `<ProtectedRoute />` e suportadas em refresh pelo `vercel.json`. O primeiro acesso é checado via RPC `public.has_any_profile()` (nunca por `SELECT count(*)` anônimo sob RLS).
+5. **Integridade de FK UUID**: `rooms.assigned_to` referencia `public.profiles(id)` (UUID). Nunca coloque strings fictícias (`'hk-1'`) em `DEFAULT_ROOMS` — use `null`.
+6. **Ciclo de sessão pós-login**: `useAuthStore.init()` verifica o usuário no servidor com `getUser()` e escuta `onAuthStateChange`; `useRoomStore.init()` dispara reativamente quando `profile?.id` muda em `src/App.tsx` e `reset()` limpa canais Realtime no logout.
+7. **Fonte única de status pendentes**: importe `HOUSEKEEPER_WORK_STATUSES` e `DND_ELIGIBLE_STATUSES` de `src/domain/roomRules.ts`. Nunca inclua `'clean'` como status pendente da camareira.
+8. **Segurança em exportação CSV**: toda célula exportada deve passar por `sanitizeCsvCell()` para neutralizar CSV/Excel Formula Injection (`=`, `+`, `-`, `@`).
+9. **Sem segredos no código ou nos logs**: nunca exponha `service_role_key` no front-end e nunca logue senhas ou tokens (`logger.ts` redige campos sensíveis automaticamente).
 
 ## 5. Contratos
 - **Tabelas Supabase**: `public.profiles`, `public.rooms`, `public.room_history`.

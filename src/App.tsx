@@ -1,23 +1,38 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { useAuthStore } from '@/application/store/useAuthStore'
 import { useRoomStore } from '@/application/store/useRoomStore'
 import { useAppStore } from '@/application/store/useAppStore'
 import { LanguageProvider } from '@/application/i18n/LanguageContext'
+import { ROUTE_ALLOWED_ROLES, resolveRouteAccess } from '@/domain/authRoutes'
 import { LoginPage } from '@/presentation/pages/LoginPage'
 import { SupervisorDashboard } from '@/presentation/pages/SupervisorDashboard'
 import { HousekeeperPage } from '@/presentation/pages/HousekeeperPage'
 import { AdminPage } from '@/presentation/pages/AdminPage'
 import { ToastContainer } from '@/presentation/components/ui/Toast'
+import { ProtectedRoute } from '@/presentation/router/ProtectedRoute'
+import { navigate, useLocation } from '@/presentation/router/navigation'
 
 export default function App() {
-  const { language } = useAppStore()
+  const { language, notify } = useAppStore()
   const { profile, authLoading, init: authInit } = useAuthStore()
   const { initialized, error, init: roomInit, reset: resetRooms } = useRoomStore()
-  const [adminMode, setAdminMode] = useState(false)
+  const { pathname, search } = useLocation()
 
-  // Check existing session on app bootstrap
+  // Bootstrap server-verified Supabase Auth session + subscribe to onAuthStateChange
   useEffect(() => {
-    authInit()
+    let cleanup: (() => void) | undefined
+    let active = true
+    authInit().then((unsubscribe) => {
+      if (active) {
+        cleanup = unsubscribe
+      } else {
+        unsubscribe()
+      }
+    })
+    return () => {
+      active = false
+      cleanup?.()
+    }
   }, [authInit])
 
   // Reactively initialize room store whenever a user authenticates, and clean up on logout
@@ -26,14 +41,36 @@ export default function App() {
       roomInit()
     } else {
       resetRooms()
-      setAdminMode(false)
     }
   }, [profile?.id, roomInit, resetRooms])
 
-  // Auth loading spinner (checking session)
-  if (authLoading) {
+  const nextParam = new URLSearchParams(search).get('next')
+  const decision = resolveRouteAccess(pathname, profile?.role ?? null, nextParam)
+
+  // Synchronize browser URL with route access policy
+  useEffect(() => {
+    if (authLoading) return
+    if (decision.action !== 'redirect') return
+
+    if (decision.reason === 'forbidden') {
+      notify('error', 'Access denied for your account role.')
+    }
+
+    const targetUrl = decision.next
+      ? `${decision.to}?next=${encodeURIComponent(decision.next)}`
+      : decision.to
+
+    navigate(targetUrl, { replace: true })
+  }, [authLoading, decision, notify])
+
+  // Auth loading spinner (verifying session with Supabase Auth)
+  if (authLoading || decision.action === 'redirect') {
     return (
-      <div className="min-h-screen bg-[#1e3a5f] flex flex-col items-center justify-center gap-6" role="status" aria-label="Loading session">
+      <div
+        className="min-h-screen bg-[#1e3a5f] flex flex-col items-center justify-center gap-6"
+        role="status"
+        aria-label="Loading session"
+      >
         <div className="flex items-center justify-center w-20 h-20 rounded-2xl bg-white/10">
           <svg viewBox="0 0 48 48" className="w-12 h-12" fill="none" aria-hidden="true">
             <path d="M6 44V24a2 2 0 0 1 2-2h32a2 2 0 0 1 2 2v20" stroke="#c9a84c" strokeWidth="2.5" strokeLinecap="round"/>
@@ -51,8 +88,8 @@ export default function App() {
     )
   }
 
-  // Not authenticated → show login
-  if (!profile) {
+  // Public route: /login
+  if (decision.route === '/login') {
     return (
       <LanguageProvider language={language}>
         <LoginPage />
@@ -61,17 +98,19 @@ export default function App() {
     )
   }
 
-  // Admin panel (admin only)
-  if (adminMode && profile.role === 'admin') {
+  // Protected route: /admin (admin only — does not require room store initialization)
+  if (decision.route === '/admin') {
     return (
       <LanguageProvider language={language}>
-        <AdminPage onBack={() => setAdminMode(false)} />
+        <ProtectedRoute allowedRoles={ROUTE_ALLOWED_ROLES['/admin']} currentPath="/admin">
+          <AdminPage onBack={() => navigate('/dashboard')} />
+        </ProtectedRoute>
         <ToastContainer />
       </LanguageProvider>
     )
   }
 
-  // Room data still loading or failed
+  // Room data still loading or failed for /dashboard and /my-rooms
   if (!initialized) {
     return (
       <div className="min-h-screen bg-[#1e3a5f] flex flex-col items-center justify-center gap-6">
@@ -119,10 +158,16 @@ export default function App() {
 
   return (
     <LanguageProvider language={language}>
-      {profile.role === 'housekeeper' ? (
-        <HousekeeperPage />
+      {decision.route === '/my-rooms' ? (
+        <ProtectedRoute allowedRoles={ROUTE_ALLOWED_ROLES['/my-rooms']} currentPath="/my-rooms">
+          <HousekeeperPage />
+        </ProtectedRoute>
       ) : (
-        <SupervisorDashboard onAdminClick={profile.role === 'admin' ? () => setAdminMode(true) : undefined} />
+        <ProtectedRoute allowedRoles={ROUTE_ALLOWED_ROLES['/dashboard']} currentPath="/dashboard">
+          <SupervisorDashboard
+            onAdminClick={profile?.role === 'admin' ? () => navigate('/admin') : undefined}
+          />
+        </ProtectedRoute>
       )}
       <ToastContainer />
     </LanguageProvider>
