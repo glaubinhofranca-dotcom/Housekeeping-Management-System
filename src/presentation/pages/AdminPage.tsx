@@ -71,8 +71,8 @@ export function AdminPage({ onBack }: AdminPageProps) {
   }
 
   async function handleDelete(user: AuthProfile) {
-    if (user.id === currentProfile?.id) {
-      alert('You cannot delete your own account.')
+      if (user.id === currentProfile?.id) {
+      setError('You cannot delete your own account.')
       return
     }
     if (!confirm(`${t('admin.deleteConfirm')}\n\n${t('admin.deleteWarning')}`)) return
@@ -160,7 +160,8 @@ export function AdminPage({ onBack }: AdminPageProps) {
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     required
-                    minLength={6}
+                    minLength={8}
+                    placeholder="Min 8 chars (letters + numbers)"
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg
                       focus:border-[#1e3a5f] focus:outline-none text-slate-800"
                   />

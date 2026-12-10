@@ -5,6 +5,12 @@ import { Button } from './ui/Button'
 import { useRoomStore } from '@/application/store/useRoomStore'
 import { useTranslation } from '@/application/i18n/LanguageContext'
 import { STATUS_CONFIG, ROOM_TYPE_CONFIG, localizeStatus, localizeType } from '@/domain/constants'
+import {
+  calculateFloorFromRoomNumber,
+  calculateRoomPriority,
+  normalizeRoomNumber,
+  validateRoomNumber,
+} from '@/domain/roomRules'
 import { nanoid } from '@/infrastructure/nanoid'
 import type { RoomStatus, RoomType } from '@/domain/types'
 
@@ -19,19 +25,13 @@ const CREATION_STATUSES: RoomStatus[] = [
 
 const ALL_TYPES: RoomType[] = ['standard', 'deluxe', 'suite', 'presidential']
 
-function floorFromNumber(num: string): number {
-  const n = parseInt(num, 10)
-  if (isNaN(n) || n < 100) return 1
-  return Math.floor(n / 100)
-}
-
 interface AddRoomModalProps {
   open: boolean
   onClose: () => void
 }
 
 export function AddRoomModal({ open, onClose }: AddRoomModalProps) {
-  const { addRoom, staff } = useRoomStore()
+  const { addRoom, staff, rooms } = useRoomStore()
   const { t, language } = useTranslation()
 
   const [number, setNumber] = useState('')
@@ -50,7 +50,7 @@ export function AddRoomModal({ open, onClose }: AddRoomModalProps) {
   // Auto-calculate floor from room number
   useEffect(() => {
     if (!floorManual && number) {
-      setFloor(floorFromNumber(number))
+      setFloor(calculateFloorFromRoomNumber(number))
     }
   }, [number, floorManual])
 
@@ -73,23 +73,24 @@ export function AddRoomModal({ open, onClose }: AddRoomModalProps) {
   }
 
   function handleSave() {
-    if (!number.trim()) {
-      setError(t('room.number') + ' is required')
+    const check = validateRoomNumber(number, rooms)
+    if (!check.valid) {
+      setError(check.reason ?? `${t('room.number')} is invalid`)
       return
     }
     addRoom({
       id: nanoid(),
-      number: number.trim(),
+      number: normalizeRoomNumber(number),
       floor,
       type,
       status,
-      priority: 50,
+      priority: calculateRoomPriority(status, floor),
       assignedTo: assignedTo || null,
       beds: ROOM_TYPE_CONFIG[type].beds,
-      notes,
-      guestName: guestName || null,
+      notes: notes.trim(),
+      guestName: guestName.trim() || null,
       checkinTime: checkinTime || null,
-    } as Parameters<typeof addRoom>[0])
+    })
     handleClose()
   }
 
@@ -149,7 +150,8 @@ export function AddRoomModal({ open, onClose }: AddRoomModalProps) {
               />
               {floorManual && (
                 <button
-                  onClick={() => { setFloorManual(false); setFloor(floorFromNumber(number)) }}
+                  type="button"
+                  onClick={() => { setFloorManual(false); setFloor(calculateFloorFromRoomNumber(number)) }}
                   className="text-xs text-[#1e3a5f] hover:underline whitespace-nowrap"
                 >
                   Auto

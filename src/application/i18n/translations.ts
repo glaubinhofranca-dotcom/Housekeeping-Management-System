@@ -135,6 +135,18 @@ export type TranslationKey =
   | 'admin.back'
   | 'admin.noUsers'
   | 'admin.editRole'
+  | 'analytics.button'
+  | 'analytics.title'
+  | 'analytics.exportCsv'
+  | 'analytics.exportSuccess'
+  | 'analytics.completionRate'
+  | 'analytics.inspectionRate'
+  | 'analytics.pending'
+  | 'analytics.unassignedPending'
+  | 'analytics.byHousekeeper'
+  | 'analytics.byFloor'
+  | 'room.history'
+  | 'room.noHistory'
 
 type Translations = Record<TranslationKey, string>
 
@@ -275,6 +287,18 @@ export const en: Translations = {
   'admin.back': 'Back to Dashboard',
   'admin.noUsers': 'No users yet.',
   'admin.editRole': 'Change Role',
+  'analytics.button': 'KPIs / CSV',
+  'analytics.title': 'Shift KPIs & Analytics',
+  'analytics.exportCsv': 'Export CSV (Excel / Power BI)',
+  'analytics.exportSuccess': 'Shift report exported as CSV.',
+  'analytics.completionRate': 'Completion',
+  'analytics.inspectionRate': 'Inspected',
+  'analytics.pending': 'Pending',
+  'analytics.unassignedPending': 'Unassigned',
+  'analytics.byHousekeeper': 'Workload by Housekeeper',
+  'analytics.byFloor': 'Progress by Floor',
+  'room.history': 'Audit History',
+  'room.noHistory': 'No changes recorded yet.',
 }
 
 export const pt: Translations = {
@@ -414,6 +438,18 @@ export const pt: Translations = {
   'admin.back': 'Voltar ao Painel',
   'admin.noUsers': 'Nenhum usuário cadastrado.',
   'admin.editRole': 'Alterar Cargo',
+  'analytics.button': 'KPIs / CSV',
+  'analytics.title': 'Indicadores do Turno (BI)',
+  'analytics.exportCsv': 'Exportar CSV (Excel / Power BI)',
+  'analytics.exportSuccess': 'Relatório do turno exportado em CSV.',
+  'analytics.completionRate': 'Conclusão',
+  'analytics.inspectionRate': 'Inspecionados',
+  'analytics.pending': 'Pendentes',
+  'analytics.unassignedPending': 'Sem Responsável',
+  'analytics.byHousekeeper': 'Carga por Camareira',
+  'analytics.byFloor': 'Progresso por Andar',
+  'room.history': 'Histórico de Auditoria',
+  'room.noHistory': 'Nenhuma alteração registrada ainda.',
 }
 
 export const es: Translations = {
@@ -553,6 +589,18 @@ export const es: Translations = {
   'admin.back': 'Volver al Panel',
   'admin.noUsers': 'No hay usuarios aún.',
   'admin.editRole': 'Cambiar Cargo',
+  'analytics.button': 'KPIs / CSV',
+  'analytics.title': 'Indicadores del Turno (BI)',
+  'analytics.exportCsv': 'Exportar CSV (Excel / Power BI)',
+  'analytics.exportSuccess': 'Reporte del turno exportado en CSV.',
+  'analytics.completionRate': 'Finalización',
+  'analytics.inspectionRate': 'Inspeccionadas',
+  'analytics.pending': 'Pendientes',
+  'analytics.unassignedPending': 'Sin Asignar',
+  'analytics.byHousekeeper': 'Carga por Camarera',
+  'analytics.byFloor': 'Progreso por Piso',
+  'room.history': 'Historial de Auditoría',
+  'room.noHistory': 'Sin cambios registrados aún.',
 }
 
 export const translations = { en, pt, es }

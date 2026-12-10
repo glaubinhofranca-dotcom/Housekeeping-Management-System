@@ -4,6 +4,7 @@ import { useAppStore } from '@/application/store/useAppStore'
 import { useAuthStore } from '@/application/store/useAuthStore'
 import { supabase } from '@/infrastructure/supabase'
 import { useTranslation } from '@/application/i18n/LanguageContext'
+import { isValidEmail, normalizeEmail, validatePasswordStrength } from '@/domain/roomRules'
 import type { Language } from '@/domain/types'
 
 const LANGUAGES: { code: Language; native: string }[] = [
@@ -57,11 +58,17 @@ export function LoginPage() {
   async function handleCreateAdmin(e: React.FormEvent) {
     e.preventDefault()
     const cleanName = name.trim()
-    const cleanEmail = email.trim().toLowerCase()
+    const cleanEmail = normalizeEmail(email)
     if (!cleanName || !cleanEmail || !password.trim()) return
 
-    if (password.length < 8 || !/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
-      setError('Password must be at least 8 characters long and contain both letters and numbers.')
+    if (!isValidEmail(cleanEmail)) {
+      setError('Please enter a valid email address.')
+      return
+    }
+
+    const pwdCheck = validatePasswordStrength(password)
+    if (!pwdCheck.valid) {
+      setError(pwdCheck.reason ?? 'Password is too weak.')
       return
     }
 
@@ -72,16 +79,16 @@ export function LoginPage() {
 
       // Try signing in first — handles the case where the auth user was already created
       // but the profile record is missing (e.g., previous attempt failed partway through)
-      const { data: signInFirst } = await supabase.auth.signInWithPassword({ email, password })
+      const { data: signInFirst } = await supabase.auth.signInWithPassword({ email: cleanEmail, password })
 
       if (signInFirst.session?.user) {
         userId = signInFirst.session.user.id
       } else {
         // Auth user doesn't exist yet — create it
         const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
-          email,
+          email: cleanEmail,
           password,
-          options: { data: { name: name.trim(), role: 'admin' } },
+          options: { data: { name: cleanName, role: 'admin' } },
         })
         if (signUpErr) {
           const msg = signUpErr.message.toLowerCase()
@@ -96,7 +103,7 @@ export function LoginPage() {
 
         // If signUp didn't auto-create a session, sign in now
         if (!signUpData.session) {
-          const { data: signInAfter, error: signInAfterErr } = await supabase.auth.signInWithPassword({ email, password })
+          const { data: signInAfter, error: signInAfterErr } = await supabase.auth.signInWithPassword({ email: cleanEmail, password })
           if (signInAfterErr) {
             const msg = signInAfterErr.message.toLowerCase()
             throw new Error(
@@ -112,9 +119,9 @@ export function LoginPage() {
       // Create (or repair) the admin profile row
       const { error: profileErr } = await supabase.from('profiles').upsert({
         id: userId,
-        name: name.trim(),
+        name: cleanName,
         role: 'admin',
-        email,
+        email: cleanEmail,
       })
       if (profileErr) {
         throw new Error(
@@ -125,7 +132,7 @@ export function LoginPage() {
 
       // Set profile directly so we bypass the sign-out race condition in init()
       useAuthStore.setState({
-        profile: { id: userId, name: name.trim(), role: 'admin', email },
+        profile: { id: userId, name: cleanName, role: 'admin', email: cleanEmail },
         authLoading: false,
         authError: null,
       })
@@ -233,7 +240,7 @@ export function LoginPage() {
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         required
-                        minLength={6}
+                        minLength={8}
                         className="w-full px-3 py-2.5 pr-10 text-sm rounded-xl border border-slate-300 bg-white
                           focus:border-[#1e3a5f] focus:outline-none focus:ring-2 focus:ring-[#1e3a5f]/20
                           text-slate-800"

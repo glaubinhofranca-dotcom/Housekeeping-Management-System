@@ -1,10 +1,10 @@
 import { useState, useEffect } from 'react'
-import { Trash2, Save } from 'lucide-react'
+import { Trash2, Save, History } from 'lucide-react'
 import { Modal } from './ui/Modal'
 import { Button } from './ui/Button'
 import { Textarea } from './ui/Input'
 import { StatusBadge, TypeBadge } from './ui/Badge'
-import { useRoomStore } from '@/application/store/useRoomStore'
+import { useRoomStore, type RoomHistoryEntry } from '@/application/store/useRoomStore'
 import { useTranslation } from '@/application/i18n/LanguageContext'
 import { STATUS_CONFIG, ROOM_TYPE_CONFIG, localizeStatus, localizeType } from '@/domain/constants'
 import type { Room, RoomStatus, RoomType } from '@/domain/types'
@@ -22,7 +22,7 @@ interface RoomDetailModalProps {
 }
 
 export function RoomDetailModal({ room, onClose }: RoomDetailModalProps) {
-  const { updateRoom, deleteRoom, staff } = useRoomStore()
+  const { updateRoom, deleteRoom, fetchRoomHistory, staff } = useRoomStore()
   const { t, language } = useTranslation()
 
   const [status, setStatus] = useState<RoomStatus>('vacant_dirty')
@@ -31,6 +31,8 @@ export function RoomDetailModal({ room, onClose }: RoomDetailModalProps) {
   const [notes, setNotes] = useState('')
   const [guestName, setGuestName] = useState('')
   const [checkinTime, setCheckinTime] = useState('')
+  const [history, setHistory] = useState<RoomHistoryEntry[]>([])
+  const [loadingHistory, setLoadingHistory] = useState(false)
 
   useEffect(() => {
     if (!room) return
@@ -40,7 +42,24 @@ export function RoomDetailModal({ room, onClose }: RoomDetailModalProps) {
     setNotes(room.notes)
     setGuestName(room.guestName ?? '')
     setCheckinTime(room.checkinTime ?? '')
-  }, [room])
+
+    let cancelled = false
+    setLoadingHistory(true)
+    fetchRoomHistory(room.id)
+      .then((entries) => {
+        if (!cancelled) setHistory(entries)
+      })
+      .catch(() => {
+        if (!cancelled) setHistory([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [room, fetchRoomHistory])
 
   if (!room) return null
 
@@ -202,6 +221,38 @@ export function RoomDetailModal({ room, onClose }: RoomDetailModalProps) {
           rows={3}
           placeholder={t('room.notesPlaceholder')}
         />
+
+        {/* Audit History */}
+        <div className="border-t border-slate-200 pt-4">
+          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-700 mb-2">
+            <History size={14} className="text-slate-400" />
+            <span>{t('room.history')}</span>
+          </div>
+          {loadingHistory ? (
+            <p className="text-xs text-slate-400">...</p>
+          ) : history.length === 0 ? (
+            <p className="text-xs text-slate-400">{t('room.noHistory')}</p>
+          ) : (
+            <ul className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+              {history.map((entry) => {
+                const actor = staff.find((s) => s.id === entry.changedBy)?.name
+                return (
+                  <li key={entry.id} className="text-xs bg-slate-50 border border-slate-200/70 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="text-slate-600 truncate">
+                      {entry.oldStatus !== entry.newStatus
+                        ? `${entry.oldStatus ?? '—'} → ${entry.newStatus ?? '—'}`
+                        : 'Assignment updated'}
+                      {actor ? ` · ${actor}` : ''}
+                    </span>
+                    <span className="text-slate-400 flex-shrink-0">
+                      {new Date(entry.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
       </div>
     </Modal>
   )

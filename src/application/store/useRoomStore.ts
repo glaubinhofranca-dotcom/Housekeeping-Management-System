@@ -1,21 +1,47 @@
 import { create } from 'zustand'
+import type { RealtimeChannel } from '@supabase/supabase-js'
 import { nanoid } from '@/infrastructure/nanoid'
 import { supabase, rowToRoom, roomToRow, rowToProfile } from '@/infrastructure/supabase'
 import type { RoomRow, ProfileRow } from '@/infrastructure/supabase'
+import { logger } from '@/infrastructure/logger'
+import { useAppStore } from '@/application/store/useAppStore'
+import { useAuthStore } from '@/application/store/useAuthStore'
 import type { Room, Staff, RoomStatus, RoomFilters, FloorConfig } from '@/domain/types'
-import { DEFAULT_ROOMS, PRIORITY_DEFAULTS, ROOM_TYPE_CONFIG } from '@/domain/constants'
+import { DEFAULT_ROOMS } from '@/domain/constants'
+import {
+  calculateRoomPriority,
+  canTransitionRoomStatus,
+  generateBulkRooms,
+  normalizeRoomNumber,
+  validateRoomNumber,
+} from '@/domain/roomRules'
+import { filterAndSortRooms, getHousekeeperRooms } from '@/domain/roomSelectors'
+
+export interface RoomHistoryEntry {
+  id: string
+  roomId: string
+  changedBy: string | null
+  oldStatus: string | null
+  newStatus: string | null
+  oldAssignedTo: string | null
+  newAssignedTo: string | null
+  notes: string | null
+  createdAt: string
+}
 
 interface RoomStore {
   rooms: Room[]
   staff: Staff[]
   filters: RoomFilters
   initialized: boolean
+  loading: boolean
   error: string | null
 
   // Lifecycle
   init: () => Promise<void>
+  reset: () => void
 
-  // Room mutations (optimistic update + background Supabase write)
+  // Room mutations (optimistic update + rollback on failure)
   addRoom: (data: Omit<Room, 'lastUpdated'>) => void
   updateRoom: (id: string, updates: Partial<Omit<Room, 'id'>>) => void
   deleteRoom: (id: string) => void
@@ -24,6 +50,7 @@ interface RoomStore {
   movePriority: (id: string, direction: 'up' | 'down') => void
   bulkGenerateRooms: (floors: FloorConfig[], replace: boolean) => void
   resetAllRooms: () => void
+  fetchRoomHistory: (roomId: string) => Promise<RoomHistoryEntry[]>
 
   // Filter mutations (local only)
   setFilters: (partial: Partial<RoomFilters>) => void
@@ -38,8 +65,25 @@ const DEFAULT_FILTERS: RoomFilters = {
   search: '',
 }
 
+let activeChannels: RealtimeChannel[] = []
+
+function clearRealtimeChannels() {
+  for (const ch of activeChannels) {
+    supabase.removeChannel(ch)
+  }
+  activeChannels = []
+}
+
 function ts() {
   return new Date().toISOString()
+}
+
+function notifyError(message: string) {
+  useAppStore.getState().notify('error', message)
+}
+
+function notifySuccess(message: string) {
+  useAppStore.getState().notify('success', message)
 }
 
 export const useRoomStore = create<RoomStore>((set, get) => ({
@@ -47,236 +91,365 @@ export const useRoomStore = create<RoomStore>((set, get) => ({
   staff: [],
   filters: DEFAULT_FILTERS,
   initialized: false,
+  loading: false,
   error: null,
 
-  // ── Initialization ─────────────────────────────────────────────────────────
+  // ── Initialization & Cleanup ───────────────────────────────────────────────
 
   init: async () => {
-    if (get().initialized) return
+    if (get().initialized || get().loading) return
+    set({ loading: true, error: null })
 
     try {
-      // Load rooms
-      const { data: roomRows, error: roomErr } = await supabase
-        .from('rooms')
-        .select('*')
-        .order('priority')
+      await logger.trace('rooms.init', async () => {
+        const { data: roomRows, error: roomErr } = await supabase
+          .from('rooms')
+          .select('*')
+          .order('priority')
 
-      if (roomErr) throw roomErr
+        if (roomErr) throw new Error(roomErr.message)
 
-      let rooms: Room[]
-      if (roomRows && roomRows.length > 0) {
-        rooms = (roomRows as RoomRow[]).map(rowToRoom)
-      } else {
-        rooms = DEFAULT_ROOMS
-        await supabase.from('rooms').upsert(rooms.map(roomToRow))
-      }
-
-      // Load staff from profiles table
-      const { data: profileRows, error: profileErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .order('name')
-
-      if (profileErr) throw profileErr
-
-      const staff: Staff[] = (profileRows as ProfileRow[] ?? [])
-        .map(rowToProfile)
-        .map((p) => ({ id: p.id, name: p.name, role: p.role }))
-
-      set({ rooms, staff, initialized: true, error: null })
-
-      // ── Realtime subscriptions ─────────────────────────────────────────────
-
-      supabase
-        .channel('rooms-changes')
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'rooms' },
-          (payload) => {
-            if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
-              const updated = rowToRoom(payload.new as RoomRow)
-              set((state) => {
-                const exists = state.rooms.some((r) => r.id === updated.id)
-                return {
-                  rooms: exists
-                    ? state.rooms.map((r) => (r.id === updated.id ? updated : r))
-                    : [...state.rooms, updated],
-                }
-              })
+        let rooms: Room[]
+        if (roomRows && roomRows.length > 0) {
+          rooms = (roomRows as RoomRow[]).map(rowToRoom)
+        } else {
+          rooms = DEFAULT_ROOMS.map((r) => ({ ...r, assignedTo: null, lastUpdated: ts() }))
+          const role = useAuthStore.getState().profile?.role
+          if (role === 'admin' || role === 'supervisor') {
+            const { error: seedErr } = await supabase.from('rooms').upsert(rooms.map(roomToRow))
+            if (seedErr) {
+              logger.warn('rooms.seed.skipped', { reason: seedErr.message })
             }
-            if (payload.eventType === 'DELETE') {
-              const id = (payload.old as RoomRow).id
-              set((state) => ({ rooms: state.rooms.filter((r) => r.id !== id) }))
-            }
-          },
-        )
-        .subscribe()
+          }
+        }
 
-      supabase
-        .channel('profiles-changes')
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'profiles' },
-          (payload) => {
-            if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
-              const p = rowToProfile(payload.new as ProfileRow)
-              const updated: Staff = { id: p.id, name: p.name, role: p.role }
-              set((state) => {
-                const exists = state.staff.some((s) => s.id === updated.id)
-                return {
-                  staff: exists
-                    ? state.staff.map((s) => (s.id === updated.id ? updated : s))
-                    : [...state.staff, updated],
-                }
-              })
-            }
-            if (payload.eventType === 'DELETE') {
-              const id = (payload.old as ProfileRow).id
-              set((state) => ({ staff: state.staff.filter((s) => s.id !== id) }))
-            }
-          },
-        )
-        .subscribe()
+        const { data: profileRows, error: profileErr } = await supabase
+          .from('profiles')
+          .select('*')
+          .order('name')
 
+        if (profileErr) throw new Error(profileErr.message)
+
+        const staff: Staff[] = ((profileRows as ProfileRow[]) ?? [])
+          .map(rowToProfile)
+          .map((p) => ({ id: p.id, name: p.name, role: p.role }))
+
+        set({ rooms, staff, initialized: true, loading: false, error: null })
+
+        // ── Realtime subscriptions (clean previous channels first) ───────────
+        clearRealtimeChannels()
+
+        const roomsChannel = supabase
+          .channel('rooms-changes')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'rooms' },
+            (payload) => {
+              if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+                const updated = rowToRoom(payload.new as RoomRow)
+                set((state) => {
+                  const exists = state.rooms.some((r) => r.id === updated.id)
+                  return {
+                    rooms: exists
+                      ? state.rooms.map((r) => (r.id === updated.id ? updated : r))
+                      : [...state.rooms, updated],
+                  }
+                })
+              }
+              if (payload.eventType === 'DELETE') {
+                const id = (payload.old as RoomRow).id
+                set((state) => ({ rooms: state.rooms.filter((r) => r.id !== id) }))
+              }
+            },
+          )
+          .subscribe()
+
+        const profilesChannel = supabase
+          .channel('profiles-changes')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'profiles' },
+            (payload) => {
+              if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+                const p = rowToProfile(payload.new as ProfileRow)
+                const updated: Staff = { id: p.id, name: p.name, role: p.role }
+                set((state) => {
+                  const exists = state.staff.some((s) => s.id === updated.id)
+                  return {
+                    staff: exists
+                      ? state.staff.map((s) => (s.id === updated.id ? updated : s))
+                      : [...state.staff, updated],
+                  }
+                })
+              }
+              if (payload.eventType === 'DELETE') {
+                const id = (payload.old as ProfileRow).id
+                set((state) => ({ staff: state.staff.filter((s) => s.id !== id) }))
+              }
+            },
+          )
+          .subscribe()
+
+        activeChannels = [roomsChannel, profilesChannel]
+      })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to connect to database'
-      set({ error: message, initialized: true })
+      set({ error: message, initialized: false, loading: false })
     }
   },
 
-  // ── Room mutations ─────────────────────────────────────────────────────────
+  reset: () => {
+    clearRealtimeChannels()
+    set({
+      rooms: [],
+      staff: [],
+      filters: DEFAULT_FILTERS,
+      initialized: false,
+      loading: false,
+      error: null,
+    })
+  },
+
+  // ── Room mutations (optimistic + rollback) ─────────────────────────────────
 
   addRoom: (data) => {
-    const room: Room = { ...data, lastUpdated: ts() }
+    const validation = validateRoomNumber(data.number, get().rooms)
+    if (!validation.valid) {
+      notifyError(validation.reason ?? 'Invalid room number.')
+      return
+    }
+
+    const previous = get().rooms
+    const room: Room = {
+      ...data,
+      number: normalizeRoomNumber(data.number),
+      priority: calculateRoomPriority(data.status, data.floor),
+      lastUpdated: ts(),
+    }
     set((state) => ({ rooms: [...state.rooms, room] }))
-    supabase.from('rooms').insert(roomToRow(room)).then(({ error }) => {
-      if (error) console.error('addRoom:', error)
-    })
+
+    logger
+      .trace('rooms.add', async () => {
+        const { error } = await supabase.from('rooms').insert(roomToRow(room))
+        if (error) throw new Error(error.message)
+      }, { roomNumber: room.number })
+      .then(() => notifySuccess(`Room ${room.number} added.`))
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError(`Could not save room ${room.number}. Check your permissions or connection.`)
+      })
   },
 
   updateRoom: (id, updates) => {
+    const previous = get().rooms
+    const target = previous.find((r) => r.id === id)
+    if (!target) return
+
     const now = ts()
+    const nextStatus = updates.status ?? target.status
+    const nextFloor = updates.floor ?? target.floor
+    const priority =
+      updates.status !== undefined && updates.priority === undefined
+        ? calculateRoomPriority(nextStatus, nextFloor)
+        : (updates.priority ?? target.priority)
+
+    const updatedRoom: Room = { ...target, ...updates, priority, lastUpdated: now }
+
     set((state) => ({
-      rooms: state.rooms.map((r) =>
-        r.id === id ? { ...r, ...updates, lastUpdated: now } : r,
-      ),
+      rooms: state.rooms.map((r) => (r.id === id ? updatedRoom : r)),
     }))
-    const room = get().rooms.find((r) => r.id === id)
-    if (!room) return
-    supabase.from('rooms').update(roomToRow(room)).eq('id', id).then(({ error }) => {
-      if (error) console.error('updateRoom:', error)
-    })
+
+    logger
+      .trace('rooms.update', async () => {
+        const { error } = await supabase.from('rooms').update(roomToRow(updatedRoom)).eq('id', id)
+        if (error) throw new Error(error.message)
+      }, { roomId: id, status: updatedRoom.status })
+      .then(() => notifySuccess(`Room ${updatedRoom.number} updated.`))
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError(`Failed to update room ${target.number}. Changes were reverted.`)
+      })
   },
 
   deleteRoom: (id) => {
+    const previous = get().rooms
+    const target = previous.find((r) => r.id === id)
     set((state) => ({ rooms: state.rooms.filter((r) => r.id !== id) }))
-    supabase.from('rooms').delete().eq('id', id).then(({ error }) => {
-      if (error) console.error('deleteRoom:', error)
-    })
+
+    logger
+      .trace('rooms.delete', async () => {
+        const { error } = await supabase.from('rooms').delete().eq('id', id)
+        if (error) throw new Error(error.message)
+      }, { roomId: id })
+      .then(() => notifySuccess(`Room ${target?.number ?? ''} deleted.`))
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError('Failed to delete room. Changes were reverted.')
+      })
   },
 
   updateRoomStatus: (id, status) => {
+    const previous = get().rooms
+    const target = previous.find((r) => r.id === id)
+    if (!target) return
+
+    const role = useAuthStore.getState().profile?.role ?? 'housekeeper'
+    const check = canTransitionRoomStatus(role, target.status, status)
+    if (!check.valid) {
+      notifyError(check.reason ?? 'Status transition not allowed.')
+      return
+    }
+
     const now = ts()
+    const nextPriority = calculateRoomPriority(status, target.floor)
+
     set((state) => ({
       rooms: state.rooms.map((r) =>
-        r.id === id
-          ? { ...r, status, priority: PRIORITY_DEFAULTS[status] + r.floor, lastUpdated: now }
-          : r,
+        r.id === id ? { ...r, status, priority: nextPriority, lastUpdated: now } : r,
       ),
     }))
-    const room = get().rooms.find((r) => r.id === id)
-    if (!room) return
-    supabase
-      .from('rooms')
-      .update({ status, priority: room.priority, last_updated: now })
-      .eq('id', id)
-      .then(({ error }) => { if (error) console.error('updateRoomStatus:', error) })
+
+    logger
+      .trace('rooms.updateStatus', async () => {
+        const { error } = await supabase
+          .from('rooms')
+          .update({ status, priority: nextPriority, last_updated: now })
+          .eq('id', id)
+        if (error) throw new Error(error.message)
+      }, { roomId: id, from: target.status, to: status })
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError(`Failed to update status for room ${target.number}.`)
+      })
   },
 
   assignRoom: (roomId, staffId) => {
+    const previous = get().rooms
     const now = ts()
     set((state) => ({
       rooms: state.rooms.map((r) =>
         r.id === roomId ? { ...r, assignedTo: staffId, lastUpdated: now } : r,
       ),
     }))
-    supabase
-      .from('rooms')
-      .update({ assigned_to: staffId, last_updated: now })
-      .eq('id', roomId)
-      .then(({ error }) => { if (error) console.error('assignRoom:', error) })
+
+    logger
+      .trace('rooms.assign', async () => {
+        const { error } = await supabase
+          .from('rooms')
+          .update({ assigned_to: staffId, last_updated: now })
+          .eq('id', roomId)
+        if (error) throw new Error(error.message)
+      }, { roomId, staffId })
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError('Failed to assign housekeeper. Changes were reverted.')
+      })
   },
 
   movePriority: (id, direction) => {
-    const { rooms } = get()
-    const sorted = [...rooms].sort((a, b) => a.priority - b.priority)
+    const previous = get().rooms
+    const sorted = [...previous].sort((a, b) => a.priority - b.priority || a.number.localeCompare(b.number))
     const sortedIdx = sorted.findIndex((r) => r.id === id)
 
     const swapIdx = direction === 'up' ? sortedIdx - 1 : sortedIdx + 1
-    if (swapIdx < 0 || swapIdx >= sorted.length) return
+    if (sortedIdx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return
 
-    const aId = sorted[sortedIdx].id
-    const bId = sorted[swapIdx].id
-    const aPriority = sorted[sortedIdx].priority
-    const bPriority = sorted[swapIdx].priority
+    const a = sorted[sortedIdx]
+    const b = sorted[swapIdx]
+    // Ensure distinct priorities even when two rooms share the same initial priority
+    const nextAPriority = a.priority === b.priority ? (direction === 'up' ? Math.max(0, b.priority - 1) : b.priority + 1) : b.priority
+    const nextBPriority = a.priority
 
     set((state) => ({
       rooms: state.rooms.map((r) => {
-        if (r.id === aId) return { ...r, priority: bPriority }
-        if (r.id === bId) return { ...r, priority: aPriority }
+        if (r.id === a.id) return { ...r, priority: nextAPriority }
+        if (r.id === b.id) return { ...r, priority: nextBPriority }
         return r
       }),
     }))
 
-    Promise.all([
-      supabase.from('rooms').update({ priority: bPriority }).eq('id', aId),
-      supabase.from('rooms').update({ priority: aPriority }).eq('id', bId),
-    ]).then(([a, b]) => {
-      if (a.error) console.error('movePriority a:', a.error)
-      if (b.error) console.error('movePriority b:', b.error)
-    })
+    logger
+      .trace('rooms.movePriority', async () => {
+        const [resA, resB] = await Promise.all([
+          supabase.from('rooms').update({ priority: nextAPriority }).eq('id', a.id),
+          supabase.from('rooms').update({ priority: nextBPriority }).eq('id', b.id),
+        ])
+        if (resA.error) throw new Error(resA.error.message)
+        if (resB.error) throw new Error(resB.error.message)
+      }, { roomId: a.id, direction })
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError('Failed to reorder room priority.')
+      })
   },
 
   bulkGenerateRooms: (floors, replace) => {
-    const generated: Room[] = []
-    for (const floor of floors) {
-      const beds = ROOM_TYPE_CONFIG[floor.type].beds
-      for (let i = 0; i < floor.count; i++) {
-        const roomNum = floor.startRoom + i
-        const number = String(floor.floor * 100 + roomNum).padStart(3, '0')
-        generated.push({
-          id: nanoid(),
-          number,
-          floor: floor.floor,
-          type: floor.type,
-          status: floor.status,
-          priority: PRIORITY_DEFAULTS[floor.status] + floor.floor,
-          assignedTo: null,
-          notes: '',
-          guestName: null,
-          checkinTime: null,
-          beds,
-          lastUpdated: ts(),
-        })
-      }
-    }
+    const previous = get().rooms
+    const generated = generateBulkRooms(floors, nanoid, ts())
+    const existing = replace ? [] : previous
+    const existingNumbers = new Set(existing.map((r) => normalizeRoomNumber(r.number)))
+    const nonDuplicateGenerated = generated.filter((r) => !existingNumbers.has(normalizeRoomNumber(r.number)))
 
-    const existing = replace ? [] : get().rooms
-    const rooms = [...existing, ...generated]
+    const rooms = [...existing, ...nonDuplicateGenerated]
     set({ rooms })
 
-    const upsertAll = async () => {
-      if (replace) await supabase.from('rooms').delete().neq('id', '')
-      await supabase.from('rooms').upsert(generated.map(roomToRow))
-    }
-    upsertAll().then(() => {}).catch((e) => console.error('bulkGenerate:', e))
+    logger
+      .trace('rooms.bulkGenerate', async () => {
+        if (replace) {
+          const { error: delErr } = await supabase.from('rooms').delete().neq('id', '')
+          if (delErr) throw new Error(delErr.message)
+        }
+        if (nonDuplicateGenerated.length > 0) {
+          const { error: upErr } = await supabase.from('rooms').upsert(nonDuplicateGenerated.map(roomToRow))
+          if (upErr) throw new Error(upErr.message)
+        }
+      }, { count: nonDuplicateGenerated.length, replace })
+      .then(() => notifySuccess(`${nonDuplicateGenerated.length} rooms generated.`))
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError('Failed to generate rooms. Changes were reverted.')
+      })
   },
 
   resetAllRooms: () => {
-    const rooms = DEFAULT_ROOMS.map((r) => ({ ...r, lastUpdated: ts() }))
+    const previous = get().rooms
+    const rooms = DEFAULT_ROOMS.map((r) => ({ ...r, assignedTo: null, lastUpdated: ts() }))
     set({ rooms })
-    supabase.from('rooms').upsert(rooms.map(roomToRow))
-      .then(({ error }) => { if (error) console.error('resetAllRooms:', error) })
+
+    logger
+      .trace('rooms.resetAll', async () => {
+        const { error } = await supabase.from('rooms').upsert(rooms.map(roomToRow))
+        if (error) throw new Error(error.message)
+      })
+      .catch(() => {
+        set({ rooms: previous })
+        notifyError('Failed to reset rooms.')
+      })
+  },
+
+  fetchRoomHistory: async (roomId) => {
+    return logger.trace('rooms.history', async () => {
+      const { data, error } = await supabase
+        .from('room_history')
+        .select('*')
+        .eq('room_id', roomId)
+        .order('created_at', { ascending: false })
+        .limit(20)
+
+      if (error) throw new Error(error.message)
+
+      return (data ?? []).map((row) => ({
+        id: row.id as string,
+        roomId: row.room_id as string,
+        changedBy: (row.changed_by as string | null) ?? null,
+        oldStatus: (row.old_status as string | null) ?? null,
+        newStatus: (row.new_status as string | null) ?? null,
+        oldAssignedTo: (row.old_assigned_to as string | null) ?? null,
+        newAssignedTo: (row.new_assigned_to as string | null) ?? null,
+        notes: (row.notes as string | null) ?? null,
+        createdAt: row.created_at as string,
+      }))
+    }, { roomId })
   },
 
   // ── Filters ────────────────────────────────────────────────────────────────
@@ -285,33 +458,12 @@ export const useRoomStore = create<RoomStore>((set, get) => ({
   clearFilters: () => set({ filters: DEFAULT_FILTERS }),
 }))
 
-// ── Selectors (pure, no Supabase) ─────────────────────────────────────────────
+// ── Selectors (pure, delegated to domain) ─────────────────────────────────────
 
-export function selectFilteredRooms(store: RoomStore): Room[] {
-  const { rooms, filters } = store
-  return rooms
-    .filter((r) => {
-      if (filters.floor !== null && r.floor !== filters.floor) return false
-      if (filters.status !== null && r.status !== filters.status) return false
-      if (filters.type !== null && r.type !== filters.type) return false
-      if (filters.assignedTo !== null) {
-        if (filters.assignedTo === '__unassigned__') {
-          if (r.assignedTo !== null) return false
-        } else {
-          if (r.assignedTo !== filters.assignedTo) return false
-        }
-      }
-      if (filters.search) {
-        const q = filters.search.toLowerCase()
-        if (!r.number.includes(q) && !(r.guestName?.toLowerCase().includes(q) ?? false)) return false
-      }
-      return true
-    })
-    .sort((a, b) => a.priority - b.priority || a.number.localeCompare(b.number))
+export function selectFilteredRooms(store: Pick<RoomStore, 'rooms' | 'filters'>): Room[] {
+  return filterAndSortRooms(store.rooms, store.filters)
 }
 
-export function selectHousekeeperRooms(store: RoomStore, staffId: string): Room[] {
-  return store.rooms
-    .filter((r) => r.assignedTo === staffId)
-    .sort((a, b) => a.priority - b.priority)
+export function selectHousekeeperRooms(store: Pick<RoomStore, 'rooms'>, staffId: string): Room[] {
+  return getHousekeeperRooms(store.rooms, staffId)
 }

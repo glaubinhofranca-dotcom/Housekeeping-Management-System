@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { LayoutGrid, Plus, Users } from 'lucide-react'
+import { BarChart3, LayoutGrid, Plus, Users } from 'lucide-react'
 import { Header } from '@/presentation/components/Header'
 import { StatsBar } from '@/presentation/components/StatsBar'
 import { RoomFilters } from '@/presentation/components/RoomFilters'
@@ -8,6 +8,7 @@ import { LoadRoomsModal } from '@/presentation/components/LoadRoomsModal'
 import { AddRoomModal } from '@/presentation/components/AddRoomModal'
 import { RoomDetailModal } from '@/presentation/components/RoomDetailModal'
 import { StaffModal } from '@/presentation/components/StaffModal'
+import { ShiftAnalyticsModal } from '@/presentation/components/ShiftAnalyticsModal'
 import { Button } from '@/presentation/components/ui/Button'
 import { useRoomStore, selectFilteredRooms } from '@/application/store/useRoomStore'
 import { useTranslation } from '@/application/i18n/LanguageContext'
@@ -26,6 +27,7 @@ export function SupervisorDashboard({ onAdminClick }: SupervisorDashboardProps) 
   const [showLoadModal, setShowLoadModal] = useState(false)
   const [showAddModal, setShowAddModal] = useState(false)
   const [showStaffModal, setShowStaffModal] = useState(false)
+  const [showAnalyticsModal, setShowAnalyticsModal] = useState(false)
   const [selectedRoom, setSelectedRoom] = useState<Room | null>(null)
 
   function handleStatusFilter(status: RoomStatus | null) {
@@ -49,6 +51,15 @@ export function SupervisorDashboard({ onAdminClick }: SupervisorDashboardProps) 
         </span>
 
         <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<BarChart3 size={14} />}
+            onClick={() => setShowAnalyticsModal(true)}
+            className="border border-slate-200 text-slate-600"
+          >
+            <span className="hidden sm:inline">{t('analytics.button')}</span>
+          </Button>
           <Button
             size="sm"
             variant="ghost"
@@ -93,6 +104,7 @@ export function SupervisorDashboard({ onAdminClick }: SupervisorDashboardProps) 
       <AddRoomModal open={showAddModal} onClose={() => setShowAddModal(false)} />
       <RoomDetailModal room={selectedRoom} onClose={() => setSelectedRoom(null)} />
       <StaffModal open={showStaffModal} onClose={() => setShowStaffModal(false)} />
+      <ShiftAnalyticsModal open={showAnalyticsModal} onClose={() => setShowAnalyticsModal(false)} />
     </div>
   )
 }

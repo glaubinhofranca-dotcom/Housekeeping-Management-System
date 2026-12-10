@@ -6,10 +6,9 @@ import { useRoomStore, selectHousekeeperRooms } from '@/application/store/useRoo
 import { useAuthStore } from '@/application/store/useAuthStore'
 import { useTranslation } from '@/application/i18n/LanguageContext'
 import { STATUS_CONFIG, localizeStatus } from '@/domain/constants'
-import type { Language, RoomStatus } from '@/domain/types'
+import { HOUSEKEEPER_WORK_STATUSES } from '@/domain/roomRules'
+import type { Language } from '@/domain/types'
 import type { TranslationKey } from '@/application/i18n/translations'
-
-const WORK_STATUSES = new Set<RoomStatus>(['checkout', 'checkin_pending', 'occupied_dirty', 'vacant_dirty', 'clean'])
 
 export function HousekeeperPage() {
   const { t, language } = useTranslation()
@@ -27,8 +26,8 @@ export function HousekeeperPage() {
     ? allRooms.filter((r) => r.floor === floorFilter)
     : allRooms
 
-  const pendingRooms = rooms.filter((r) => WORK_STATUSES.has(r.status))
-  const doneRooms = rooms.filter((r) => !WORK_STATUSES.has(r.status))
+  const pendingRooms = rooms.filter((r) => HOUSEKEEPER_WORK_STATUSES.has(r.status))
+  const doneRooms = rooms.filter((r) => !HOUSEKEEPER_WORK_STATUSES.has(r.status))
 
   const allDone = allRooms.length > 0 && pendingRooms.length === 0 && floorFilter === null
 
@@ -113,7 +112,7 @@ export function HousekeeperPage() {
                 </h3>
                 <div className="space-y-2 opacity-70">
                   {doneRooms.map((room) => (
-                    <DoneRoomRow key={room.id} room={typeof room === 'object' ? room : room} language={language} />
+                    <DoneRoomRow key={room.id} room={room} language={language} />
                   ))}
                 </div>
               </section>

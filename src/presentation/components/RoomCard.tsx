@@ -5,9 +5,10 @@ import {
 } from 'lucide-react'
 import { StatusBadge, TypeBadge } from './ui/Badge'
 import { Button } from './ui/Button'
-import type { Room, Staff, RoomStatus } from '@/domain/types'
+import type { Room, Staff } from '@/domain/types'
 import { useTranslation } from '@/application/i18n/LanguageContext'
 import { useRoomStore } from '@/application/store/useRoomStore'
+import { DND_ELIGIBLE_STATUSES, HOUSEKEEPER_WORK_STATUSES } from '@/domain/roomRules'
 
 // ── Supervisor Card ──────────────────────────────────────────────────────────
 
@@ -95,14 +96,6 @@ export function SupervisorRoomCard({ room, staff, onClick, style }: SupervisorRo
 
 // ── Housekeeper Card ─────────────────────────────────────────────────────────
 
-// Statuses where the housekeeper has pending work
-const PENDING_STATUSES = new Set<RoomStatus>([
-  'checkout', 'checkin_pending', 'occupied_dirty', 'vacant_dirty',
-])
-
-// DND is only meaningful when a guest is present
-const DND_ELIGIBLE = new Set<RoomStatus>(['occupied_dirty'])
-
 interface HousekeeperRoomCardProps {
   room: Room
   index: number
@@ -113,8 +106,8 @@ export function HousekeeperRoomCard({ room, index, total }: HousekeeperRoomCardP
   const { t } = useTranslation()
   const { updateRoomStatus, movePriority } = useRoomStore()
 
-  const isPending = PENDING_STATUSES.has(room.status)
-  const isDndEligible = DND_ELIGIBLE.has(room.status)
+  const isPending = HOUSEKEEPER_WORK_STATUSES.has(room.status)
+  const isDndEligible = DND_ELIGIBLE_STATUSES.has(room.status)
 
   return (
     <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
