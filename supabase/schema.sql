@@ -166,16 +166,22 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.profiles TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.rooms TO authenticated;
 GRANT SELECT ON public.room_history TO authenticated;
 
--- Políticas de PROFILES (sem recursão e sem escalonamento de privilégio)
-DROP POLICY IF EXISTS "Usuários autenticados podem ver perfis" ON public.profiles;
-DROP POLICY IF EXISTS "Usuários podem atualizar o próprio nome" ON public.profiles;
-DROP POLICY IF EXISTS "Admins possuem controle total de perfis" ON public.profiles;
-DROP POLICY IF EXISTS "Allow all ops on profiles" ON public.profiles;
-DROP POLICY IF EXISTS "Leitura de perfis para autenticados" ON public.profiles;
-DROP POLICY IF EXISTS "Inserção de perfis" ON public.profiles;
-DROP POLICY IF EXISTS "Atualização de perfis" ON public.profiles;
-DROP POLICY IF EXISTS "Exclusão de perfis por admin" ON public.profiles;
+-- Remove todas as policies antigas das 3 tabelas (evita conflito com policies legadas)
+DO $$
+DECLARE
+  pol RECORD;
+BEGIN
+  FOR pol IN
+    SELECT schemaname, tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN ('profiles', 'rooms', 'room_history')
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
+  END LOOP;
+END $$;
 
+-- Políticas de PROFILES (sem recursão e sem escalonamento de privilégio)
 CREATE POLICY "Leitura de perfis para autenticados"
   ON public.profiles FOR SELECT
   TO authenticated
@@ -207,17 +213,6 @@ CREATE POLICY "Exclusão de perfis por admin"
   USING ((SELECT private.is_admin()));
 
 -- Políticas de ROOMS (menor privilégio: camareira só atualiza quartos atribuídos a ela)
-DROP POLICY IF EXISTS "Usuários autenticados podem ler quartos" ON public.rooms;
-DROP POLICY IF EXISTS "Camareiras podem atualizar status dos quartos" ON public.rooms;
-DROP POLICY IF EXISTS "Apenas admins/supervisores podem deletar/criar quartos" ON public.rooms;
-DROP POLICY IF EXISTS "Allow all ops on rooms" ON public.rooms;
-DROP POLICY IF EXISTS "Leitura de quartos para autenticados" ON public.rooms;
-DROP POLICY IF EXISTS "Atualização de quartos para autenticados" ON public.rooms;
-DROP POLICY IF EXISTS "Escrita e exclusão de quartos por admin/supervisor" ON public.rooms;
-DROP POLICY IF EXISTS "Camareiras atualizam apenas quartos atribuídos" ON public.rooms;
-DROP POLICY IF EXISTS "Inserção de quartos por admin/supervisor" ON public.rooms;
-DROP POLICY IF EXISTS "Exclusão de quartos por admin/supervisor" ON public.rooms;
-
 CREATE POLICY "Leitura de quartos para autenticados"
   ON public.rooms FOR SELECT
   TO authenticated
@@ -231,8 +226,8 @@ CREATE POLICY "Inserção de quartos por admin/supervisor"
 CREATE POLICY "Camareiras atualizam apenas quartos atribuídos"
   ON public.rooms FOR UPDATE
   TO authenticated
-  USING ((SELECT private.is_admin_or_supervisor()) OR assigned_to = (SELECT auth.uid()))
-  WITH CHECK ((SELECT private.is_admin_or_supervisor()) OR assigned_to = (SELECT auth.uid()));
+  USING ((SELECT private.is_admin_or_supervisor()) OR assigned_to::text = (SELECT auth.uid())::text)
+  WITH CHECK ((SELECT private.is_admin_or_supervisor()) OR assigned_to::text = (SELECT auth.uid())::text);
 
 CREATE POLICY "Exclusão de quartos por admin/supervisor"
   ON public.rooms FOR DELETE
@@ -240,7 +235,6 @@ CREATE POLICY "Exclusão de quartos por admin/supervisor"
   USING ((SELECT private.is_admin_or_supervisor()));
 
 -- Políticas de ROOM_HISTORY (somente leitura para autenticados; gravação via trigger)
-DROP POLICY IF EXISTS "Usuários autenticados podem ver histórico" ON public.room_history;
 CREATE POLICY "Usuários autenticados podem ver histórico"
   ON public.room_history FOR SELECT
   TO authenticated
@@ -380,12 +374,22 @@ BEGIN
       new_assigned_to,
       notes
     ) VALUES (
-      NEW.id,
+      NEW.id::text,
       (SELECT auth.uid()),
       OLD.status,
       NEW.status,
-      OLD.assigned_to,
-      NEW.assigned_to,
+      CASE
+        WHEN OLD.assigned_to IS NOT NULL
+         AND OLD.assigned_to::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        THEN OLD.assigned_to::text::uuid
+        ELSE NULL
+      END,
+      CASE
+        WHEN NEW.assigned_to IS NOT NULL
+         AND NEW.assigned_to::text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        THEN NEW.assigned_to::text::uuid
+        ELSE NULL
+      END,
       NEW.notes
     );
   END IF;
@@ -436,7 +440,7 @@ SELECT
     1
   ) AS completion_rate_pct
 FROM public.profiles p
-LEFT JOIN public.rooms r ON r.assigned_to = p.id
+LEFT JOIN public.rooms r ON r.assigned_to::text = p.id::text
 WHERE p.role = 'housekeeper'
 GROUP BY p.id, p.name
 ORDER BY pending_rooms DESC, p.name ASC;
@@ -457,10 +461,10 @@ SELECT
   next_hk.name AS new_assignee_name,
   h.notes
 FROM public.room_history h
-LEFT JOIN public.rooms r ON r.id = h.room_id
-LEFT JOIN public.profiles actor ON actor.id = h.changed_by
-LEFT JOIN public.profiles prev_hk ON prev_hk.id = h.old_assigned_to
-LEFT JOIN public.profiles next_hk ON next_hk.id = h.new_assigned_to
+LEFT JOIN public.rooms r ON r.id::text = h.room_id::text
+LEFT JOIN public.profiles actor ON actor.id::text = h.changed_by::text
+LEFT JOIN public.profiles prev_hk ON prev_hk.id::text = h.old_assigned_to::text
+LEFT JOIN public.profiles next_hk ON next_hk.id::text = h.new_assigned_to::text
 ORDER BY h.created_at DESC;
 
 REVOKE ALL ON public.v_shift_kpis FROM anon;
